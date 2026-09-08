@@ -9337,7 +9337,7 @@ function renderContactsAndGroups(){
     const isActive=(type==='user'&&activePartner?.id===data.id)||(type==='group'&&activeGroup?.id===data.id);
     row.className='contact';
     const isSelf=data.id===myProfile?.id;
-    let name=type==='group'?data.name:(isSelf?t('it_favorites'):(typeof window.slGetDisplayName==='function'?window.slGetDisplayName(data):(data.first_name?`${data.first_name} ${data.last_name||''}`:data.username)));
+    let name=type==='group'?data.name:(isSelf?(typeof t==='function'?t('it_favorites'):'Избранное'):(typeof window.slGetDisplayName==='function'?window.slGetDisplayName(data):(data.first_name&&data.first_name!=='Чат'?`${data.first_name} ${data.last_name||''}`.trim():(data.username||data.first_name||'Чат'))));
     if(type==='user' && !isSelf && (!name || name===data.username)){
       try{
         const _ln=JSON.parse(localStorage.getItem('sl_local_names')||'{}')||{};
@@ -69750,6 +69750,284 @@ body.in-chat .bottom-tabs, body.in-chat #sl-nav-search-btn{display:none!importan
   }, true);
 
   console.log('[SOLE-SWIPE] gen='+GEN);
+})();
+</script>
+
+
+
+<script>
+/* ============================================================
+   FAST CHATS + HYDRATE NAMES/AVATARS (parallel)
+   Fixes "Чат" placeholders and slow list load
+   ============================================================ */
+(function(){
+  if (window.__SL_HYDRATE_CHATS) return;
+  window.__SL_HYDRATE_CHATS = 1;
+
+  function uid(){
+    try {
+      if (window.myProfile && myProfile.id) return String(myProfile.id);
+      var u = firebase.auth().currentUser;
+      return u ? String(u.uid) : null;
+    } catch(e){ return null; }
+  }
+
+  function dbRef(){
+    return window.firebaseDb || (window.firebase && firebase.database && firebase.database()) || null;
+  }
+
+  function cacheKey(id){ return 'sl_contacts_cache_v2_' + id; }
+
+  function saveCache(id, items){
+    try {
+      localStorage.setItem(cacheKey(id), JSON.stringify({ ts: Date.now(), items: items }));
+    } catch(e){}
+  }
+
+  function loadCache(id){
+    try {
+      var raw = localStorage.getItem(cacheKey(id));
+      if (!raw) return null;
+      var o = JSON.parse(raw);
+      if (o && Array.isArray(o.items)) return o.items;
+      if (Array.isArray(o)) return o;
+    } catch(e){}
+    return null;
+  }
+
+  function isSupport(id){
+    id = String(id||'');
+    return id === 'support_sline' || id === 'support_inbox_admin';
+  }
+
+  function needsHydrate(c){
+    if (!c || !c.id) return false;
+    var n = String(c.first_name || c.name || '');
+    if (!n || n === 'Чат' || n === 'Chat') return true;
+    if (!c.avatar_url && !c.photo_url) return true;
+    return false;
+  }
+
+  function applyList(items){
+    var me = uid();
+    if (!Array.isArray(items)) items = [];
+    // dedupe
+    var map = {};
+    items.forEach(function(c){
+      if (!c || !c.id) return;
+      var id = String(c.id);
+      if (isSupport(id)) return;
+      var prev = map[id];
+      if (!prev) map[id] = c;
+      else {
+        // prefer real name over "Чат"
+        if ((!prev.first_name || prev.first_name === 'Чат') && c.first_name && c.first_name !== 'Чат')
+          prev.first_name = c.first_name;
+        if (!prev.avatar_url && c.avatar_url) prev.avatar_url = c.avatar_url;
+        if (c.lastMessage) prev.lastMessage = c.lastMessage;
+        if (c.lastAt) prev.lastAt = c.lastAt;
+        if (c.username) prev.username = c.username;
+      }
+    });
+    if (me) {
+      if (!map[me]) {
+        map[me] = { id: me, first_name: 'Избранное', lastMessage: 'Заметки', isSelf: true, _dmWithMe: true };
+      } else {
+        map[me].first_name = 'Избранное';
+        map[me].isSelf = true;
+      }
+    }
+    var out = Object.keys(map).map(function(k){ return map[k]; });
+    out.sort(function(a,b){
+      if (me && String(a.id) === me) return -1;
+      if (me && String(b.id) === me) return 1;
+      return String(b.lastAt||'').localeCompare(String(a.lastAt||''));
+    });
+    window.contacts = out;
+    try { contacts = out; } catch(e){}
+    return out;
+  }
+
+  function renderNow(){
+    try {
+      if (window.renderContactsAndGroups) {
+        if (window.renderContactsAndGroups.force) window.renderContactsAndGroups.force();
+        else window.renderContactsAndGroups();
+      }
+    } catch(e){}
+  }
+
+  // Parallel profile hydrate — batches of 12
+  async function hydrateProfiles(ids){
+    var d = dbRef();
+    if (!d || !ids || !ids.length) return;
+    window.__slLockedPeers = window.__slLockedPeers || {};
+    var pending = ids.filter(function(id){
+      id = String(id);
+      if (!id || isSupport(id)) return false;
+      var p = window.__slLockedPeers[id] || (window.contacts||[]).find(function(c){ return String(c.id)===id; });
+      return !p || needsHydrate(p);
+    });
+    // unique
+    var seen = {};
+    pending = pending.filter(function(id){ id=String(id); if(seen[id]) return false; seen[id]=1; return true; });
+
+    for (var i = 0; i < pending.length; i += 12) {
+      var batch = pending.slice(i, i + 12);
+      var snaps = await Promise.all(batch.map(function(pid){
+        return Promise.all([
+          d.ref('tables/profiles/' + pid).once('value').catch(function(){ return null; }),
+          d.ref('profiles/' + pid).once('value').catch(function(){ return null; })
+        ]).then(function(pair){
+          var a = pair[0] && pair[0].val && pair[0].val();
+          var b = pair[1] && pair[1].val && pair[1].val();
+          return a || b || null;
+        }).catch(function(){ return null; });
+      }));
+      batch.forEach(function(pid, idx){
+        var pv = snaps[idx];
+        if (!pv) return;
+        var prev = window.__slLockedPeers[pid] || {};
+        var name = pv.first_name || pv.name || pv.username || prev.first_name || 'Чат';
+        window.__slLockedPeers[pid] = Object.assign({}, prev, {
+          id: pid,
+          first_name: name,
+          last_name: pv.last_name || prev.last_name || '',
+          username: pv.username || prev.username || '',
+          avatar_url: pv.avatar_url || pv.photo_url || prev.avatar_url || null,
+          color: pv.color || prev.color,
+          _dmWithMe: true
+        });
+      });
+      // merge into contacts and re-render after each batch (progressive)
+      var bag = (window.contacts || []).slice();
+      Object.keys(window.__slLockedPeers).forEach(function(pid){
+        var p = window.__slLockedPeers[pid];
+        var found = false;
+        for (var j = 0; j < bag.length; j++) {
+          if (String(bag[j].id) === pid) {
+            if (p.first_name && p.first_name !== 'Чат') bag[j].first_name = p.first_name;
+            if (p.last_name) bag[j].last_name = p.last_name;
+            if (p.username) bag[j].username = p.username;
+            if (p.avatar_url) bag[j].avatar_url = p.avatar_url;
+            found = true;
+            break;
+          }
+        }
+        if (!found) bag.push(p);
+      });
+      applyList(bag);
+      renderNow();
+    }
+    var me = uid();
+    if (me) saveCache(me, window.contacts || []);
+  }
+
+  async function fetchIndexAndHydrate(){
+    var me = uid();
+    var d = dbRef();
+    if (!me || !d) return;
+
+    // 1) paint cache immediately
+    var cached = loadCache(me);
+    if (cached && cached.length) {
+      applyList(cached);
+      renderNow();
+    }
+
+    // 2) index
+    try {
+      var snap = await d.ref('user_chat_index/' + me).once('value');
+      var idx = snap.val() || {};
+      window.__slLockedPeers = window.__slLockedPeers || {};
+      var bag = (window.contacts || []).slice();
+      var needIds = [];
+
+      Object.keys(idx).forEach(function(k){
+        if (!k || k.indexOf('g_') === 0) return;
+        if (isSupport(k)) return;
+        var meta = idx[k] || {};
+        var peer = String(meta.peer_id || meta.peer || meta.with || k);
+        if (!peer || peer === me || isSupport(peer)) return;
+
+        var prev = window.__slLockedPeers[peer] || {};
+        // Prefer cache name over "Чат"
+        var cachedPeer = (cached || []).find(function(c){ return String(c.id) === peer; });
+        var name = meta.first_name || meta.name || prev.first_name || (cachedPeer && cachedPeer.first_name) || 'Чат';
+        var av = meta.avatar_url || prev.avatar_url || (cachedPeer && cachedPeer.avatar_url) || null;
+
+        var item = {
+          id: peer,
+          first_name: name,
+          last_name: meta.last_name || prev.last_name || (cachedPeer && cachedPeer.last_name) || '',
+          username: meta.username || prev.username || (cachedPeer && cachedPeer.username) || '',
+          lastMessage: meta.lastMessage || meta.last_text || prev.lastMessage || (cachedPeer && cachedPeer.lastMessage) || '',
+          lastAt: meta.lastAt || meta.updated || prev.lastAt || (cachedPeer && cachedPeer.lastAt) || null,
+          avatar_url: av,
+          _dmWithMe: true
+        };
+        window.__slLockedPeers[peer] = Object.assign({}, prev, item);
+        bag.push(item);
+        if (needsHydrate(item)) needIds.push(peer);
+      });
+
+      applyList(bag);
+      renderNow();
+      saveCache(me, window.contacts || []);
+
+      // 3) hydrate missing names/avatars in parallel batches
+      if (needIds.length) {
+        await hydrateProfiles(needIds);
+      }
+    } catch(e){ console.warn('[hydrate] index', e); }
+  }
+
+  // Also hydrate any visible "Чат" rows after render
+  function hydrateVisiblePlaceholders(){
+    var need = [];
+    (window.contacts || []).forEach(function(c){
+      if (needsHydrate(c)) need.push(String(c.id));
+    });
+    if (need.length) hydrateProfiles(need);
+  }
+
+  function boot(){
+    var me = uid();
+    if (!me) return;
+    // instant cache
+    var cached = loadCache(me);
+    if (cached && cached.length) {
+      applyList(cached);
+      renderNow();
+    }
+    fetchIndexAndHydrate();
+  }
+
+  // Run early and on auth
+  setTimeout(boot, 80);
+  setTimeout(boot, 500);
+  setTimeout(hydrateVisiblePlaceholders, 2500);
+
+  try {
+    firebase.auth().onAuthStateChanged(function(u){
+      if (u) {
+        setTimeout(boot, 150);
+        setTimeout(hydrateVisiblePlaceholders, 2000);
+      }
+    });
+  } catch(e){}
+
+  // Hook loadChats once
+  if (typeof window.loadChats === 'function' && !window.loadChats._hydrate) {
+    var _lc = window.loadChats;
+    window.loadChats = async function(){
+      try { await _lc.apply(this, arguments); } catch(e){}
+      setTimeout(fetchIndexAndHydrate, 200);
+    };
+    window.loadChats._hydrate = 1;
+  }
+
+  console.log('[HYDRATE-CHATS] parallel names/avatars');
 })();
 </script>
 
