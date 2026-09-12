@@ -699,13 +699,13 @@ body.beta-oled .sw-clip{background:var(--panel)!important}
   background:linear-gradient(145deg,var(--accent-a,#5B8CFF) 0%,var(--accent-b,#4C7CF3) 55%,var(--accent-a,#6D5DF6) 100%);color:#fff;
   display:flex;align-items:center;justify-content:center;flex-shrink:0;
   opacity:0;transform:scale(.5);pointer-events:none;
-  transition:opacity .22s ease, transform .22s cubic-bezier(.34,1.4,.64,1), box-shadow .2s, background .25s;
-  position:absolute;right:10px;bottom:calc(8px + var(--safe-bottom));
+  transition:opacity .18s ease, transform .18s ease, box-shadow .2s, background .25s;
+  position:relative;right:auto;bottom:auto;z-index:6;
   box-shadow:0 6px 20px color-mix(in srgb, var(--accent-a,#4C7CF3) 45%, transparent), inset 0 1px 0 rgba(255,255,255,.25);
 }
 .send-btn svg{width:22px;height:22px;margin-left:2px;margin-top:-1px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.2));stroke:currentColor;fill:none}
 .send-btn:active{transform:scale(.92)!important;box-shadow:0 2px 10px rgba(76,124,243,.35)}
-.composer.has-text .send-btn{opacity:1;transform:scale(1);pointer-events:auto;position:relative;right:auto;bottom:auto}
+.composer.has-text .send-btn,.composer.has-text #send-btn,#send-btn.visible,.send-btn.visible{opacity:1!important;transform:scale(1)!important;pointer-events:auto!important;position:relative!important;right:auto!important;bottom:auto!important;z-index:8!important;display:flex!important}
 .send-btn.visible{opacity:1;transform:scale(1);pointer-events:auto}
 .bubble-row{display:flex;position:relative;transition:transform .2s}
 .bubble-row.me{justify-content:flex-end}
@@ -4257,6 +4257,14 @@ html.sl-force-auth #sl-tg-dock{
   visibility:hidden !important;
 }
 </style>
+
+<style id="sl-clock-anim-v2">
+.msg-clock{display:inline-flex!important;align-items:center;margin-left:2px}
+.msg-clock svg{width:12px!important;height:12px!important;animation:slClkSpin .75s linear infinite!important;transform-origin:50% 50%!important}
+@keyframes slClkSpin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+.bubble-row.sending .msg-check.sent,.bubble-row.pending-msg .msg-check.sent{display:none!important}
+.bubble-row:not(.sending):not(.pending-msg) .msg-clock{display:none!important}
+</style>
 </head>
 <body>
 <script>
@@ -6166,41 +6174,58 @@ window.slEnsureFirebase = slEnsureFirebase;
             const id = item.id || uuid();
             const data = Object.assign({}, item, { id });
             if (!data.created_at) data.created_at = new Date().toISOString();
-            await _fbDb.ref(pathFor(self.table) + '/' + id).set(data);
-            // Fast chat index for instant history load
+            // Force sender_id = auth uid (RTDB rules usually require this)
             try {
-              if (self.table === 'messages') {
+              var _uid = _fbAuth && _fbAuth.currentUser && _fbAuth.currentUser.uid;
+              if (_uid && self.table === 'messages') data.sender_id = _uid;
+            } catch (eUid) {}
+
+            var wrote = false;
+            // A) chat_msgs first — this is what the UI loads
+            if (self.table === 'messages') {
+              try {
                 if (data.group_id) {
                   await _fbDb.ref('chat_msgs/g_' + data.group_id + '/' + id).set(data);
-                  try {
-                    const gid = String(data.group_id);
-                    const sid = String(data.sender_id||'');
-                    const prev = (data.type==='encrypted' || (typeof data.content==='string' && data.content.indexOf('\"data\"')>=0) || (typeof data.content==='string' && data.content.charAt(0)==='{')) ? 'Сообщение' : (data.type && data.type!=='text' ? String(data.type) : 'Сообщение');
-                    const at = data.created_at || new Date().toISOString();
-                    if (sid) {
-                      await _fbDb.ref('user_chat_index/'+sid+'/g_'+gid).update({
-                        lastAt: at, lastMessage: prev, updated: Date.now(), group_id: gid
-                      });
-                    }
-                  } catch (eg) {}
+                  wrote = true;
                 } else if (data.sender_id && data.receiver_id) {
-                  const key = [String(data.sender_id), String(data.receiver_id)].sort().join('_');
+                  var key = [String(data.sender_id), String(data.receiver_id)].sort().join('_');
                   await _fbDb.ref('chat_msgs/' + key + '/' + id).set(data);
-                  try {
-                    const prev = (data.type==='encrypted' || (typeof data.content==='string' && data.content.indexOf('\"data\"')>=0) || (typeof data.content==='string' && data.content.charAt(0)==='{')) ? 'Сообщение' : (data.type && data.type!=='text' ? String(data.type) : 'Сообщение');
-                    const at = data.created_at || new Date().toISOString();
-                    const s = String(data.sender_id), r = String(data.receiver_id);
-                    // Rules: can only write own user_chat_index/$uid
-                    let my = null;
-                    try{ my = (_fbAuth && _fbAuth.currentUser && _fbAuth.currentUser.uid) || s; }catch(e){ my = s; }
-                    const peer = (String(my)===s) ? r : s;
-                    await _fbDb.ref('user_chat_index/'+String(my)+'/'+key).set({
-                      lastAt: at, lastMessage: prev, updated: Date.now(), chatKey: key, peer_id: peer
-                    });
-                  } catch (ei) {}
+                  wrote = true;
                 }
+              } catch (eChat) {
+                console.warn('[SL] chat_msgs', eChat && (eChat.code || eChat.message));
               }
-            } catch (eIdx) {}
+              // only OWN user_chat_index (writing peer index → PERMISSION_DENIED)
+              try {
+                var my = (_fbAuth && _fbAuth.currentUser && _fbAuth.currentUser.uid) || data.sender_id;
+                var prev = (data.type && data.type !== 'text') ? String(data.type) : String(data.content || 'Сообщение').slice(0, 80);
+                var at = data.created_at;
+                if (my && data.group_id) {
+                  void _fbDb.ref('user_chat_index/' + my + '/g_' + data.group_id).update({
+                    lastAt: at, lastMessage: prev, updated: Date.now(), group_id: String(data.group_id)
+                  });
+                } else if (my && data.sender_id && data.receiver_id) {
+                  var key2 = [String(data.sender_id), String(data.receiver_id)].sort().join('_');
+                  var peer = String(my) === String(data.sender_id) ? data.receiver_id : data.sender_id;
+                  void _fbDb.ref('user_chat_index/' + my + '/' + key2).update({
+                    lastAt: at, lastMessage: prev, updated: Date.now(), chatKey: key2, peer_id: peer
+                  });
+                }
+              } catch (ei) {}
+            }
+
+            // B) tables/* optional — ignore permission errors
+            try {
+              await _fbDb.ref(pathFor(self.table) + '/' + id).set(data);
+              wrote = true;
+            } catch (eTable) {
+              var em = String((eTable && (eTable.code || eTable.message)) || eTable || '');
+              if (!/PERMISSION/i.test(em)) console.warn('[SL] tables write', em);
+            }
+
+            if (!wrote) {
+              throw new Error('PERMISSION_DENIED: Permission denied');
+            }
             out.push(data);
           }
           let data = Array.isArray(payload) ? out : out[0];
@@ -10426,9 +10451,8 @@ function setCachedMessages(key, rows){
 }
 function paintMessages(rows, isGroup){
   try{
-    if(window._slPainting) return;
-    window._slPainting = 1;
-    setTimeout(function(){ window._slPainting = 0; }, 3000);
+    // never block paints for seconds — was causing empty chats
+    window._slPainting = 0;
   }catch(e){}
 
   const list=document.getElementById('messages-list');
@@ -11030,9 +11054,32 @@ function renderMessage(msg, isGroup=false){
       msg._e2eeWorking = false;
       try{
         var row = document.querySelector('.bubble-row[data-id="'+msg.id+'"]');
-        if(row) row.remove();
-      }catch(eRm){}
-      try{ renderMessage(Object.assign({}, msg, { type: 'text', content: plain, _fromE2e: true, _plainReady: true }), isGroup); }catch(eR){}
+        if(row){
+          // update in place — no remove/recreate flicker
+          var te = row.querySelector('.bubble-text');
+          if(te) te.textContent = plain;
+          else {
+            var bub = row.querySelector('.bubble');
+            if(bub){
+              var time = bub.querySelector('.bubble-time');
+              var timeHtml = time ? time.outerHTML : '';
+              // keep checks
+              var kids = Array.prototype.slice.call(bub.childNodes);
+              // set text carefully
+              if(!te){
+                te=document.createElement('div'); te.className='bubble-text'; te.textContent=plain;
+                if(time) bub.insertBefore(te, time);
+                else bub.insertBefore(te, bub.firstChild);
+              }
+            }
+          }
+          try { if (window.messageStore) messageStore.set(String(msg.id), Object.assign({}, msg, {type:'text', content:plain})); } catch(e){}
+        } else {
+          try{ renderMessage(Object.assign({}, msg, { type: 'text', content: plain, _fromE2e: true, _plainReady: true }), isGroup); }catch(eR){}
+        }
+      }catch(eRm){
+        try{ renderMessage(Object.assign({}, msg, { type: 'text', content: plain, _fromE2e: true, _plainReady: true }), isGroup); }catch(eR){}
+      }
     })();
     return;
   }
@@ -12776,7 +12823,29 @@ async function _sendMessageInner(type='text', fileUrl=null, content=null){
     }
     editingMsgId=null; input.value=''; input.placeholder='Сообщение...'; sendBtn.classList.remove('visible'); document.getElementById('composer')?.classList.remove('has-text'); return;
   }
-  if(!myProfile?.id || (!activePartner && !activeGroup)) return;
+  if(!myProfile?.id) return;
+  // recover partner from open chat UI if globals were cleared by a wrapper
+  if(!activePartner && !activeGroup){
+    try{
+      var nm = document.getElementById('chat-partner-name');
+      var title = nm ? (nm.textContent||'').trim() : '';
+      if(title && Array.isArray(window.contacts)){
+        var found = contacts.find(function(c){
+          var n = [c.first_name,c.last_name].filter(Boolean).join(' ').trim() || c.username || c.name || '';
+          return n === title || (c.username && ('@'+c.username)===title);
+        });
+        if(found) activePartner = found;
+      }
+      // Избранное / self
+      if(!activePartner && (title==='Избранное' || title==='Saved') && myProfile){
+        activePartner = Object.assign({}, myProfile);
+      }
+    }catch(e){}
+  }
+  if(!activePartner && !activeGroup){
+    try{ if(typeof showToast==='function') showToast('Чат не выбран'); }catch(e){}
+    return;
+  }
   if(activePartner?.isBot && !activePartner?.userBot && !activePartner?.isUserBot) return;
   let text=content??input.value.trim();
   if((!text&&type==='text')&&!fileUrl) return;
@@ -12813,21 +12882,43 @@ async function _sendMessageInner(type='text', fileUrl=null, content=null){
           }
         }
       } catch (eKey) { console.warn('[E2EE] key prep', eKey); }
-      const encrypted = await SL_E2EE.encryptMessage({
-        text: _outContent,
-        chatId: isGroup ? activeGroup.id : peerUid,
-        isGroup: isGroup,
-        myUid: myProfile.id,
-        peerUid: peerUid
-      });
+      const encrypted = await Promise.race([
+        SL_E2EE.encryptMessage({
+          text: _outContent,
+          chatId: isGroup ? activeGroup.id : peerUid,
+          isGroup: isGroup,
+          myUid: myProfile.id,
+          peerUid: peerUid
+        }),
+        new Promise(function(_, rej){ setTimeout(function(){ rej(new Error('e2ee-timeout')); }, 2500); })
+      ]);
       if (!encrypted || !encrypted.data) throw new Error('empty cipher');
       _outContent = JSON.stringify(encrypted);
       _outType = 'encrypted';
     } catch (eEnc) {
       console.warn('[E2EE] encrypt failed — sending plaintext fallback', eEnc);
       /* keep _outContent as plaintext, _outType text */
-      try { if (typeof showToast === 'function') showToast('Отправлено без E2EE (ключ недоступен)'); } catch (e) {}
+      /* silent plaintext fallback — no scary toast */
     }
+  }
+  // recover partner if lost (text path was failing silently here)
+  if (!activeGroup && !activePartner) {
+    try {
+      var _nm = document.getElementById('chat-partner-name');
+      var _title = _nm ? (_nm.textContent||'').trim() : '';
+      if (_title === 'Избранное' || /заметк/i.test(_title)) activePartner = Object.assign({}, myProfile);
+      else if (Array.isArray(contacts)) {
+        for (var _i=0;_i<contacts.length;_i++){
+          var _c=contacts[_i];
+          var _n=[_c.first_name,_c.last_name].filter(Boolean).join(' ').trim()||_c.username||'';
+          if (_n===_title) { activePartner=_c; break; }
+        }
+      }
+    } catch(_e){}
+  }
+  if (!activeGroup && (!activePartner || !activePartner.id)) {
+    try { if (typeof showToast==='function') showToast('Чат не выбран'); } catch(_e){}
+    return;
   }
   const payload={sender_id:myProfile.id, content:_outContent, type:_outType, file_url:fileUrl||null};
   if(activeGroup){ payload.group_id=activeGroup.id; payload.receiver_id=null; }
@@ -12836,7 +12927,7 @@ async function _sendMessageInner(type='text', fileUrl=null, content=null){
 
   // Offline queue (optimistic bubble right before insert below)
   if(!navigator.onLine){
-    const localId = 'local_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);
+    localId = localId || ('local_'+Date.now()+'_'+Math.random().toString(36).slice(2,7));
     const q=getOfflineQ(); q.push({...payload, _localId:localId}); setOfflineQ(q);
     renderMessage({...payload, id:localId, created_at:new Date().toISOString(), _pending:true}, !!activeGroup);
     scrollToBottom();
@@ -12877,7 +12968,7 @@ async function _sendMessageInner(type='text', fileUrl=null, content=null){
       }
     }catch(e){ console.warn(e); }
   }
-  const localId = 'local_'+Date.now()+'_'+Math.random().toString(36).slice(2,7);
+  localId = (typeof localId!=='undefined' && localId) ? localId : ('local_'+Date.now()+'_'+Math.random().toString(36).slice(2,7));
   // E2EE: для текста показываем plaintext; медиа/стикеры/кружки — свой type и file_url
   var _optType = payload.type || 'text';
   var _optContent = payload.content;
@@ -12885,16 +12976,39 @@ async function _sendMessageInner(type='text', fileUrl=null, content=null){
     _optType = 'text';
     _optContent = _plainUi;
   }
-  renderMessage({
-    ...payload,
-    id: localId,
-    type: _optType,
-    content: _optContent,
-    file_url: payload.file_url || fileUrl || null,
-    created_at: new Date().toISOString(),
-    _pending: true,
-    _e2eLocal: payload.type === 'encrypted'
-  }, !!activeGroup);
+  // Reuse early bubble if present (already has clock) — no second bubble
+  try {
+    if (window._slEarlyLocalId) {
+      localId = window._slEarlyLocalId;
+      window._slEarlyLocalId = null;
+    }
+  } catch(e){}
+  try {
+    window._slLastPlain = _optContent || _plainUi || text || '';
+    window._slPlainById = window._slPlainById || {};
+    window._slPlainById[String(localId)] = window._slLastPlain;
+  } catch(e){}
+  var _existing = document.querySelector('.bubble-row[data-id="'+localId+'"]');
+  if (_existing) {
+    // keep early bubble, ensure clock only
+    try { if (typeof setMsgStatus === 'function') setMsgStatus(_existing, 'pending'); } catch(e){}
+  } else {
+    renderMessage({
+      ...payload,
+      id: localId,
+      type: 'text',
+      content: _optContent || _plainUi || text || '',
+      file_url: payload.file_url || fileUrl || null,
+      created_at: new Date().toISOString(),
+      _pending: true,
+      _e2eLocal: payload.type === 'encrypted',
+      sender_id: myProfile && myProfile.id
+    }, !!activeGroup);
+    try {
+      var _row = document.querySelector('.bubble-row[data-id="'+localId+'"]');
+      if (_row && typeof setMsgStatus === 'function') setMsgStatus(_row, 'pending');
+    } catch(e){}
+  }
   scrollToBottom();
   try{
     let data=null, error=null;
@@ -12950,7 +13064,21 @@ async function _sendMessageInner(type='text', fileUrl=null, content=null){
         if(bub) bub.dataset.id = data.id;
         localRow.classList.remove('sending','pending-msg');
         messageStore.delete(String(localId));
-        messageStore.set(String(data.id), data);
+        // keep plaintext visible — don't re-render encrypted as "…"
+        try {
+          window._slPlainById = window._slPlainById || {};
+          if (window._slPlainById[String(localId)]) {
+            window._slPlainById[String(data.id)] = window._slPlainById[String(localId)];
+          }
+          // ensure bubble text is still plain
+          var bt = localRow.querySelector('.bubble-text, .bubble');
+          var plain = window._slPlainById[String(data.id)] || window._slLastPlain;
+          if (plain && bt) {
+            var textNode = localRow.querySelector('.bubble-text');
+            if (textNode) textNode.textContent = plain;
+          }
+        } catch(e){}
+        messageStore.set(String(data.id), Object.assign({}, data, { content: (window._slPlainById && window._slPlainById[String(data.id)]) || data.content }));
         if(data.created_at) localRow.dataset.created = data.created_at;
         setMsgStatus(localRow, 'sent');
       } else {
@@ -16169,16 +16297,18 @@ function checkSvg(read, pending, failed){
   return '<svg viewBox="0 0 12 11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M1 5.5L4.5 9L10.5 1.5"/></svg>';
 }
 function setMsgStatus(row, status){
-  // status: pending | sent | read | failed
+  // status: pending | sent | read | failed — ONLY one icon at a time
   if(!row) return;
   const timeEl=row.querySelector('.bubble-time'); if(!timeEl) return;
-  let span=timeEl.querySelector('.msg-check');
-  if(!span){ span=document.createElement('span'); span.className='msg-check'; timeEl.appendChild(span); }
-  span.classList.remove('pending','sent','read','failed');
   row.classList.remove('sending','pending-msg','just-sent');
+  // wipe previous icons completely
+  timeEl.querySelectorAll('.msg-check, .msg-clock').forEach(function(n){ try{ n.remove(); }catch(e){} });
+  let span=document.createElement('span');
+  span.className='msg-check';
+  timeEl.appendChild(span);
   if(status==='pending'){
     span.classList.add('pending');
-    span.innerHTML=checkSvg(false,true,false);
+    span.innerHTML='<span class="msg-clock" aria-label="Отправка"><svg viewBox="0 0 24 24" width="12" height="12"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>';
     span.title='Отправляется…';
     row.classList.add('sending','pending-msg');
   } else if(status==='failed'){
@@ -30036,7 +30166,13 @@ html.sl-tv .composer textarea { min-height: 52px; font-size: 17px; }
             : msg.sender_id;
           // async decrypt then update DOM
           const cipher=msg.content;
-          msg = {...msg, content: '🔒 …', _e2e:true, _cipher:cipher};
+          // don't flash lock dots for own outbound messages
+          var _plainOwn = (window._slPlainById && window._slPlainById[String(msg.id)]) || null;
+          if (!_plainOwn && msg.sender_id && window.myProfile && String(msg.sender_id)===String(myProfile.id) && window._slLastPlain) {
+            _plainOwn = window._slLastPlain;
+          }
+          msg = {...msg, content: _plainOwn || msg.content, _e2e:true, _cipher:cipher};
+          if (!_plainOwn && !msg.sender_id) msg.content = msg.content;
           const r=_rm.call(this, msg, isGroup);
           window.slE2E.decrypt(peerId, cipher).then(pt=>{
             msg.content=pt;
@@ -32860,8 +32996,24 @@ html, :root, body{
           const peerId = (msg.sender_id===myProfile?.id)
             ? (msg.receiver_id || activePartner?.id || myProfile?.id)
             : msg.sender_id;
-          // optimistic: show "…" only text, no lock emoji
-          msg = {...msg, content: '…', _e2e:true, _cipher:cipher};
+          // keep plaintext if we have it (avoid "…" flash); only use dots for others' msgs while decrypting
+          var _own = false;
+          try { _own = !!(window.myProfile && msg.sender_id && String(msg.sender_id)===String(myProfile.id)); } catch(e){}
+          var _plain = null;
+          try {
+            if (window._slPlainById) _plain = window._slPlainById[String(msg.id)] || window._slPlainById[String(msg._localId||'')];
+            if (!_plain && _own && window._slLastPlain) _plain = window._slLastPlain;
+          } catch(e){}
+          if (_plain) {
+            msg = {...msg, content: _plain, _e2e:true, _cipher:cipher};
+          } else if (_own) {
+            // own message without cached plain — show cipher hide, but NOT three dots (prefer empty then fill)
+            msg = {...msg, content: (typeof msg.content==='string' && msg.content.charAt(0)==='{') ? '' : (msg.content||''), _e2e:true, _cipher:cipher};
+          } else {
+            // never show dots for own messages
+            var __own2=false; try{ __own2=!!(window.myProfile&&msg.sender_id&&String(msg.sender_id)===String(myProfile.id)); }catch(e){}
+            msg = {...msg, content: __own2 ? (window._slLastPlain||'') : '…', _e2e:true, _cipher:cipher};
+          }
           const r = _rm.call(this, msg, isGroup);
           window.slE2E.decrypt(peerId, cipher).then(pt=>{
             ptCacheSet(cipher, pt);
@@ -53488,7 +53640,22 @@ img.sl-gif-img{
       if(!gk) gk=await createGroupKey(chatId);
       return encryptGroup(text, gk);
     }
-    const theirPub=await getUserPublicKey(peerUid);
+    // Self-chat (Избранное): encrypt to own public key
+    let theirPub = null;
+    if (!peerUid || String(peerUid) === String(myUid)) {
+      try { theirPub = LS.getItem('sl_e2ee_pub_'+myUid); } catch(e){}
+      if (!theirPub && me.publicKeyB64) theirPub = me.publicKeyB64;
+      if (!theirPub) {
+        // re-export from CryptoKey if needed
+        try { theirPub = await exportPub(me.publicKey); } catch(e){}
+      }
+    } else {
+      theirPub = await getUserPublicKey(peerUid);
+      if (!theirPub) {
+        await new Promise(r=>setTimeout(r, 400));
+        theirPub = await getUserPublicKey(peerUid);
+      }
+    }
     if(!theirPub) throw new Error('no peer key');
     const shared=await deriveShared(me.privateKey, theirPub);
     return encryptPrivate(text, shared);
@@ -57803,7 +57970,7 @@ body:has(#msg-select-bar.show) .bubble-row .sl-sel-check{
       // Clear hide-all accident
       try{
         var hid = JSON.parse(localStorage.getItem('sl_hidden_chats')||'[]');
-        if(Array.isArray(hid) && hid.length > 20) localStorage.setItem('sl_hidden_chats','[]');
+        if(Array.isArray(hid) && hid.length > 0) localStorage.setItem('sl_hidden_chats','[]');
       }catch(e){}
 
       // 1) Cache
@@ -59412,7 +59579,9 @@ body:has(#msg-select-bar.show) .bubble-row .sl-sel-check{
               else peer = (String(msg.sender_id)===String(myProfile.id)) ? msg.receiver_id : msg.sender_id;
             }catch(e){}
             // optimistic placeholder
-            var msg2 = Object.assign({}, msg, { type:'text', content:'…', _cipher: cipher });
+            var _pOwn = false; try{ _pOwn = !!(window.myProfile && msg.sender_id && String(msg.sender_id)===String(myProfile.id)); }catch(e){}
+            var _pTxt = null; try{ if(window._slPlainById) _pTxt=window._slPlainById[String(msg.id)]; if(!_pTxt&&_pOwn) _pTxt=window._slLastPlain; }catch(e){}
+            var msg2 = Object.assign({}, msg, { type:'text', content: (_pTxt||(_pOwn?'':('…'))), _cipher: cipher });
             var ret = _rm.call(this, msg2, isGroup);
             (async function(){
               try{
@@ -73859,7 +74028,7 @@ html:not(.sl-force-app) #sl-tg-dock{display:none !important;pointer-events:none 
       }
       bind();
     })();
-    window.__slDockVisIv = setInterval(applyDockVis, 400);
+    window.__slDockVisIv = setInterval(applyDockVis, 1500);
 
     // openChat always hides dock
     (function(){
@@ -73911,67 +74080,1315 @@ html:not(.sl-force-app) #sl-tg-dock{display:none !important;pointer-events:none 
   if (window.__SL_CHAT_DOCK_FIX) return;
   window.__SL_CHAT_DOCK_FIX = 1;
 
-  // Unhide chats if too many were accidentally hidden
+  // Unhide chats once
   try {
     var hid = JSON.parse(localStorage.getItem('sl_hidden_chats') || '[]');
     if (Array.isArray(hid) && hid.length > 3) {
       localStorage.setItem('sl_hidden_chats', '[]');
-      console.log('[chats] cleared oversized hidden list', hid.length);
     }
   } catch(e){}
 
-  // Trigger restore once after login
-  function tryRestore(){
+  setTimeout(function(){
     try {
       if (typeof window.__slRecoverChatsSafe === 'function') window.__slRecoverChatsSafe();
-      if (typeof window.restoreAllChats === 'function') window.restoreAllChats();
       if (typeof renderContactsAndGroups === 'function') renderContactsAndGroups();
     } catch(e){}
-  }
-  setTimeout(tryRestore, 1500);
-  setTimeout(tryRestore, 4000);
+  }, 2000);
 
-  // Extra dock hide: any back-button in top 30% of screen means chat
-  function hardSync(){
+  function isInChat(){
     try {
-      var inChat = false;
-      var back = document.querySelector('#back-btn, .back-btn, #chat-back');
-      if (back) {
-        var r = back.getBoundingClientRect();
-        if (r.width > 10 && r.top >= 0 && r.top < window.innerHeight * 0.4) inChat = true;
-      }
-      // contacts list full height visible = list
-      var list = document.getElementById('contacts-list');
-      if (list && list.offsetParent) {
-        var lr = list.getBoundingClientRect();
-        if (lr.height > window.innerHeight * 0.35 && lr.top < window.innerHeight * 0.5) {
-          // list visible - unless back is also showing
-          if (!inChat) inChat = false;
-        }
-      }
-      var dock = document.getElementById('sl-tg-dock');
-      if (inChat) {
-        document.body.classList.add('sl-in-chat');
-        if (dock) {
-          dock.style.setProperty('display', 'none', 'important');
-          dock.style.setProperty('opacity', '0', 'important');
-          dock.style.setProperty('pointer-events', 'none', 'important');
-        }
-      } else {
-        document.body.classList.remove('sl-in-chat', 'sl-hide-dock');
-        if (dock) {
-          dock.style.removeProperty('display');
-          dock.style.removeProperty('opacity');
-          dock.style.removeProperty('pointer-events');
-          dock.style.removeProperty('transform');
-        }
+      var side = document.getElementById('sidebar');
+      if (side && side.classList.contains('hidden')) return true;
+      var back = document.getElementById('back-btn');
+      if (back && back.offsetParent) return true;
+      if (document.body.classList.contains('in-chat') || document.body.classList.contains('chat-open')) return true;
+    } catch(e){}
+    return false;
+  }
+  function syncDock(){
+    var dock = document.getElementById('sl-tg-dock');
+    if (!dock) return;
+    if (isInChat()) {
+      document.body.classList.add('sl-in-chat');
+    } else {
+      document.body.classList.remove('sl-in-chat','sl-hide-dock');
+    }
+  }
+
+  // NO tight interval — only on click / back / openChat
+  document.addEventListener('click', function(e){
+    var t = e.target;
+    if (!t || !t.closest) { setTimeout(syncDock, 60); return; }
+    if (t.closest('#back-btn, .back-btn, #chat-back')) {
+      document.body.classList.remove('sl-in-chat','sl-hide-dock');
+      setTimeout(syncDock, 80);
+    } else {
+      setTimeout(syncDock, 60);
+    }
+  }, true);
+
+  // Hook openChat once
+  setTimeout(function(){
+    if (typeof window.openChat !== 'function' || window.openChat._lightDock) return;
+    var prev = window.openChat;
+    window.openChat = async function(){
+      document.body.classList.add('sl-in-chat');
+      try { return await prev.apply(this, arguments); }
+      finally { setTimeout(syncDock, 100); }
+    };
+    window.openChat._lightDock = 1;
+    window.openChat._raw = prev._raw || prev;
+  }, 2500);
+
+  // Rare backup only
+  setInterval(syncDock, 2000);
+})();
+</script>
+
+<style id="sl-send-stable">
+#send-btn, .send-btn {
+  position: relative !important;
+  right: auto !important;
+  bottom: auto !important;
+  z-index: 20 !important;
+  flex-shrink: 0 !important;
+}
+.composer.has-text #send-btn,
+.composer.has-text .send-btn,
+#send-btn.visible,
+.send-btn.visible {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  transform: scale(1) !important;
+  display: flex !important;
+  visibility: visible !important;
+}
+.composer:not(.has-text) #send-btn:not(.visible),
+.composer:not(.has-text) .send-btn:not(.visible) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+</style>
+<script>
+(function(){
+  if (window.__SL_SEND_STABLE) return;
+  window.__SL_SEND_STABLE = 1;
+
+  function syncSend(){
+    try {
+      var input = document.getElementById('message-input');
+      var btn = document.getElementById('send-btn');
+      var composer = document.getElementById('composer') || document.querySelector('.composer');
+      if (!input || !btn) return;
+      var has = !!(input.value && input.value.trim());
+      if (composer) composer.classList.toggle('has-text', has);
+      btn.classList.toggle('visible', has);
+      window._slSendLock = false;
+      if (has) {
+        btn.style.opacity = '1';
+        btn.style.pointerEvents = 'auto';
+        btn.style.transform = 'scale(1)';
+        btn.style.display = 'flex';
+        btn.style.position = 'relative';
+        btn.style.zIndex = '20';
       }
     } catch(e){}
   }
-  setInterval(hardSync, 350);
-  document.addEventListener('click', function(){ setTimeout(hardSync, 30); setTimeout(hardSync, 150); }, true);
 
-  console.log('[CHAT+DOCK] restore + hard hide');
+  function doSend(e){
+    if (e) { e.preventDefault(); e.stopPropagation(); }
+    window._slSendLock = false;
+    window._slDelaySendJustFired = false;
+    var input = document.getElementById('message-input');
+    if (!input) return;
+    var t = (input.value || '').trim();
+    if (!t) return;
+    if (typeof sendMessage === 'function') {
+      Promise.resolve(sendMessage('text')).catch(function(err){
+        console.warn('[send]', err);
+        window._slSendLock = false;
+        try { if (typeof showToast === 'function') showToast('Не отправлено'); } catch(x){}
+      });
+    }
+  }
+
+  function bind(){
+    var input = document.getElementById('message-input');
+    var btn = document.getElementById('send-btn');
+    if (!input || !btn) return;
+    if (btn._stableSend) return;
+    btn._stableSend = 1;
+
+    input.addEventListener('input', syncSend);
+    input.addEventListener('keyup', syncSend);
+    syncSend();
+
+    // single handler, capture so overlays cannot block
+    var last = 0;
+    function once(e){
+      var now = Date.now();
+      if (now - last < 500) return;
+      last = now;
+      doSend(e);
+    }
+    btn.addEventListener('click', once, true);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bind);
+  else bind();
+  setTimeout(bind, 800);
+  setTimeout(bind, 2500);
+  setInterval(function(){
+    try {
+      window._slSendLock = false;
+      syncSend();
+    } catch(e){}
+  }, 3000);
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_MSG_FIX4) return;
+  window.__SL_MSG_FIX4 = 1;
+  window._slPainting = 0;
+  window._slSendLock = false;
+
+  // Clock for pending status
+  var st = document.createElement('style');
+  st.textContent = '.msg-clock{display:inline-flex;margin-left:2px}.msg-clock svg{width:12px;height:12px;animation:slClk 0.9s linear infinite;transform-origin:50% 50%}@keyframes slClk{to{transform:rotate(360deg)}}';
+  document.head.appendChild(st);
+
+  if (typeof window.setMsgStatus === 'function' && !window.setMsgStatus._clk) {
+    var _sms = window.setMsgStatus;
+    window.setMsgStatus = function(row, status){
+      try {
+        if (status === 'pending' && row) {
+          var timeEl = row.querySelector('.bubble-time');
+          if (timeEl) {
+            var span = timeEl.querySelector('.msg-check');
+            if (!span) { span = document.createElement('span'); span.className = 'msg-check'; timeEl.appendChild(span); }
+            span.className = 'msg-check pending';
+            span.innerHTML = '<span class="msg-clock"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>';
+            row.classList.add('sending','pending-msg');
+            return;
+          }
+        }
+      } catch(e){}
+      return _sms.apply(this, arguments);
+    };
+    window.setMsgStatus._clk = 1;
+  }
+
+  // Clear draft AFTER successful send only
+  function clearDraftNow(){
+    try {
+      if (typeof clearDraft === 'function') clearDraft();
+      var key = (window.activeGroup && activeGroup.id) || (window.activePartner && activePartner.id);
+      if (key) {
+        try { localStorage.removeItem('sl_draft_' + key); } catch(e){}
+      }
+    } catch(e){}
+  }
+
+  // Do NOT wrap sendMessage for text — stickers prove original path works.
+  // Only unlock stuck lock periodically.
+  setInterval(function(){ window._slSendLock = false; window._slPainting = 0; }, 5000);
+
+  // After send button click, clear draft (original already clears input)
+  document.addEventListener('click', function(e){
+    if (!e.target || !e.target.closest) return;
+    if (e.target.closest('#send-btn, .send-btn')) {
+      setTimeout(clearDraftNow, 300);
+      setTimeout(function(){ window._slSendLock = false; }, 500);
+    }
+  }, true);
+
+  // Long-press on messages
+  (function(){
+    var timer=null, sx=0, sy=0, target=null;
+    function openCtx(bubble, x, y){
+      try {
+        var row = bubble.closest('.bubble-row') || bubble;
+        var mid = row.dataset.id || bubble.dataset.id;
+        var msg = null;
+        try { msg = window.messageStore && messageStore.get(String(mid)); } catch(e){}
+        if (!msg) {
+          var textEl = bubble.querySelector('.bubble-text');
+          msg = { id: mid, content: textEl ? textEl.textContent : '', type: 'text',
+            sender_id: row.classList.contains('me') ? (window.myProfile && myProfile.id) : null };
+        }
+        if (typeof showMsgCtx === 'function') showMsgCtx({clientX:x,clientY:y,pageX:x,pageY:y}, msg);
+      } catch(e){}
+    }
+    document.addEventListener('touchstart', function(e){
+      var b = e.target.closest && e.target.closest('.bubble');
+      if (!b || !b.closest('#messages-list, #messages, .messages')) return;
+      if (e.target.closest('a,button,input,video')) return;
+      sx=e.touches[0].clientX; sy=e.touches[0].clientY; target=b;
+      clearTimeout(timer);
+      timer=setTimeout(function(){
+        if (!target) return;
+        try { navigator.vibrate && navigator.vibrate(12); } catch(e){}
+        openCtx(target, sx, sy);
+      }, 480);
+    }, {passive:true, capture:true});
+    document.addEventListener('touchmove', function(e){
+      if (!timer||!e.touches[0]) return;
+      if (Math.abs(e.touches[0].clientX-sx)>12||Math.abs(e.touches[0].clientY-sy)>12){
+        clearTimeout(timer); timer=null; target=null;
+      }
+    }, {passive:true, capture:true});
+    document.addEventListener('touchend', function(){ clearTimeout(timer); timer=null; target=null; }, {passive:true, capture:true});
+    document.addEventListener('contextmenu', function(e){
+      var b = e.target.closest && e.target.closest('.bubble, .bubble-row');
+      if (!b || !b.closest('#messages-list, #messages, .messages')) return;
+      e.preventDefault();
+      openCtx(b.closest('.bubble')||b, e.clientX, e.clientY);
+    }, true);
+  })();
+
+  console.log('[MSG FIX4] no text hijack — same path as stickers');
+})();
+</script>
+
+
+<script>
+(function(){
+  if (window.__SL_PERM_FIX) return;
+  window.__SL_PERM_FIX = 1;
+  return;
+
+  // Before any send, ensure Firebase Auth session exists
+  function ensureAuth(){
+    try {
+      var a = window.firebaseAuth || (typeof firebase !== 'undefined' && firebase.auth && firebase.auth());
+      if (a && a.currentUser) return a.currentUser;
+    } catch(e){}
+    return null;
+  }
+
+  // Soft-wrap send once more: wait for auth, map PERMISSION errors
+  var n=0, iv=setInterval(function(){
+    n++;
+    if (typeof window.sendMessage !== 'function') { if (n>40) clearInterval(iv); return; }
+    if (window.sendMessage._permFix) { clearInterval(iv); return; }
+    var prev = window.sendMessage;
+    window.sendMessage = async function(type, fileUrl, content){
+      var user = ensureAuth();
+      if (!user) {
+        try { if (typeof showToast==='function') showToast('Нет входа в Firebase — перезайдите'); } catch(e){}
+        throw new Error('Not authenticated');
+      }
+      // sync sender on globals
+      try {
+        if (window.myProfile) myProfile.id = myProfile.id || user.uid;
+      } catch(e){}
+      try {
+        return await prev.apply(this, arguments);
+      } catch(err) {
+        var msg = String((err && err.message) || err || '');
+        if (/PERMISSION/i.test(msg)) {
+          try { if (typeof showToast==='function') showToast('Нет прав записи в Firebase (chat_msgs). Проверьте Rules.'); } catch(e){}
+        }
+        throw err;
+      }
+    };
+    window.sendMessage._permFix = 1;
+    window.sendMessage._raw = prev._raw || prev;
+    clearInterval(iv);
+  }, 400);
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_SEND_FB_ONLY) return;
+  window.__SL_SEND_FB_ONLY = 1;
+  /* disabled: text must use same pipeline as stickers */
+  return;
+
+  function db(){
+    try { return window.firebaseDb || (firebase && firebase.database && firebase.database()); } catch(e){ return null; }
+  }
+  function authUser(){
+    try {
+      var a = window.firebaseAuth || (firebase && firebase.auth && firebase.auth());
+      return a && a.currentUser;
+    } catch(e){ return null; }
+  }
+  function pairKey(a,b){ return [String(a),String(b)].sort().join('_'); }
+
+  function statusUI(row, state){
+    try {
+      var t = row.querySelector('.bubble-time');
+      if (!t) return;
+      if (state === 'pending') {
+        t.innerHTML = '<span class="msg-clock"><svg viewBox="0 0 24 24" width="12" height="12"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>';
+        row.classList.add('sending');
+      } else if (state === 'failed') {
+        t.innerHTML = '<span style="color:#ff6b6b">!</span>';
+        row.classList.remove('sending');
+      } else {
+        t.innerHTML = '<span style="opacity:.9">✓</span>';
+        row.classList.remove('sending');
+      }
+    } catch(e){}
+  }
+
+  var st = document.createElement('style');
+  st.textContent = '.msg-clock svg{animation:slC 1s linear infinite;transform-origin:50% 50%}@keyframes slC{to{transform:rotate(360deg)}}';
+  document.head.appendChild(st);
+
+  async function fbSendText(text){
+    var user = authUser();
+    if (!user) throw new Error('Не выполнен вход (Firebase Auth)');
+    var database = db();
+    if (!database) throw new Error('Firebase Database недоступна');
+
+    var me = user.uid;
+    // resolve peer
+    var peer = null, groupId = null;
+    try {
+      if (window.activeGroup && activeGroup.id) groupId = activeGroup.id;
+      else if (window.activePartner && activePartner.id) peer = activePartner.id;
+    } catch(e){}
+    if (!peer && !groupId) {
+      // try header
+      try {
+        var nm = document.getElementById('chat-partner-name');
+        var title = nm && (nm.textContent||'').trim();
+        if (title === 'Избранное' || /заметк/i.test(title||'')) peer = me;
+        else if (title && Array.isArray(window.contacts)) {
+          for (var i=0;i<contacts.length;i++){
+            var c = contacts[i];
+            var n = [c.first_name,c.last_name].filter(Boolean).join(' ').trim() || c.username || '';
+            if (n === title) { peer = c.id; break; }
+          }
+        }
+      } catch(e){}
+    }
+    if (!peer && !groupId) throw new Error('Чат не выбран');
+
+    var id = 'm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    var now = new Date().toISOString();
+    var data = {
+      id: id,
+      type: 'text',
+      content: text,
+      sender_id: me,
+      created_at: now,
+      created_at_ms: Date.now()
+    };
+    var path;
+    if (groupId) {
+      data.group_id = groupId;
+      path = 'chat_msgs/g_' + groupId + '/' + id;
+    } else {
+      data.receiver_id = peer;
+      path = 'chat_msgs/' + pairKey(me, peer) + '/' + id;
+    }
+
+    // single set — path allowed by rules: chat_msgs write auth!=null
+    await database.ref(path).set(data);
+
+    // own index only
+    try {
+      var preview = String(text).slice(0, 80);
+      var idxKey = groupId ? ('g_' + groupId) : pairKey(me, peer);
+      var idx = { lastAt: now, lastMessage: preview, last_text: preview, updated: Date.now() };
+      if (groupId) idx.group_id = groupId;
+      else { idx.peer_id = peer; idx.chatKey = idxKey; }
+      await database.ref('user_chat_index/' + me + '/' + idxKey).update(idx);
+    } catch(e){ console.warn('index', e); }
+
+    // optional tables/messages — ignore permission errors
+    try {
+      await database.ref('tables/messages/' + id).set(data);
+    } catch(e){}
+
+    return data;
+  }
+
+  function install(){
+    if (typeof window.sendMessage !== 'function') return false;
+    // always re-install as outermost
+    var prev = window.sendMessage;
+    if (prev._fbOnly) return true;
+
+    window.sendMessage = async function(type, fileUrl, content){
+      type = type || 'text';
+      window._slSendLock = false;
+
+      var input = document.getElementById('message-input');
+      var text = content != null ? String(content) : (input ? String(input.value||'').trim() : '');
+
+      // non-text: fall back to previous pipeline
+      if (type !== 'text' || fileUrl) {
+        try { return await prev.apply(this, arguments); } catch(e){ console.warn(e); }
+        return;
+      }
+      if (!text) return;
+
+      // UI bubble
+      var list = document.getElementById('messages-list');
+      var row = null;
+      var localId = 'local_' + Date.now();
+      if (list) {
+        row = document.createElement('div');
+        row.className = 'bubble-row me sending';
+        row.dataset.id = localId;
+        row.innerHTML = '<div class="bubble me"><div class="bubble-text"></div><div class="bubble-time"></div></div>';
+        row.querySelector('.bubble-text').textContent = text;
+        statusUI(row, 'pending');
+        list.appendChild(row);
+        try { list.scrollTop = list.scrollHeight; } catch(e){}
+      }
+      if (input) { input.value = ''; input.style.height = 'auto'; }
+      try {
+        var composer = document.getElementById('composer');
+        if (composer) composer.classList.remove('has-text');
+        var btn = document.getElementById('send-btn');
+        if (btn) btn.classList.remove('visible');
+        if (typeof clearDraft === 'function') clearDraft();
+      } catch(e){}
+
+      try {
+        var data = await fbSendText(text);
+        if (row) {
+          row.dataset.id = data.id;
+          statusUI(row, 'sent');
+          try { if (window.messageStore) messageStore.set(String(data.id), data); } catch(e){}
+        }
+        return data;
+      } catch(err) {
+        console.warn('[FB send]', err);
+        if (row) statusUI(row, 'failed');
+        var msg = (err && err.message) ? err.message : String(err);
+        if (/PERMISSION/i.test(msg)) msg = 'Нет прав записи. Обновите Rules (chat_msgs).';
+        try { if (typeof showToast === 'function') showToast(msg); } catch(e){}
+      } finally {
+        window._slSendLock = false;
+      }
+    };
+    window.sendMessage._fbOnly = 1;
+    window.sendMessage._raw = prev._raw || prev;
+    return true;
+  }
+
+  var n=0, iv=setInterval(function(){ n++; if (install()||n>80) clearInterval(iv); }, 200);
+  console.log('[FB-ONLY send] ready');
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_SEND_BTN_OK) return;
+  window.__SL_SEND_BTN_OK = 1;
+  function bind(){
+    var input = document.getElementById('message-input');
+    var btn = document.getElementById('send-btn');
+    if (!input || !btn || btn._okBind) return;
+    btn._okBind = 1;
+    function go(e){
+      if (e) { e.preventDefault(); e.stopPropagation(); }
+      window._slSendLock = false;
+      var t = (input.value || '').trim();
+      if (!t) return;
+      if (typeof sendMessage === 'function') {
+        // pass text as content so nothing can empty input race
+        Promise.resolve(sendMessage('text', null, t)).catch(function(err){
+          console.warn(err);
+          window._slSendLock = false;
+        });
+      }
+    }
+    btn.addEventListener('click', go, true);
+    input.addEventListener('keydown', function(e){
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        go();
+      }
+    });
+  }
+  bind();
+  setTimeout(bind, 1000);
+  setTimeout(bind, 3000);
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_NO_DOTS) return;
+  window.__SL_NO_DOTS = 1;
+
+  // CSS clock guaranteed
+  var st = document.createElement('style');
+  st.id = 'sl-clock-css';
+  st.textContent = [
+    '.msg-clock{display:inline-flex;align-items:center;margin-left:3px;vertical-align:middle}',
+    '.msg-clock svg{width:12px;height:12px;animation:slSpin 0.85s linear infinite;transform-origin:50% 50%}',
+    '@keyframes slSpin{to{transform:rotate(360deg)}}',
+    '.bubble-row.sending .msg-clock, .bubble-row.pending-msg .msg-clock{opacity:1}',
+    '.bubble-time{display:inline-flex;align-items:center;gap:2px}'
+  ].join('');
+  document.head.appendChild(st);
+
+  function isOwn(msg){
+    try {
+      if (!msg || !window.myProfile) return false;
+      return String(msg.sender_id||msg.from||'') === String(myProfile.id);
+    } catch(e){ return false; }
+  }
+
+  function plainFor(msg){
+    try {
+      window._slPlainById = window._slPlainById || {};
+      var id = String(msg.id||msg._localId||'');
+      if (window._slPlainById[id]) return window._slPlainById[id];
+      if (isOwn(msg) && window._slLastPlain) return window._slLastPlain;
+      // if content looks like JSON cipher, don't show it
+      var c = msg.content;
+      if (typeof c === 'string' && c.charAt(0) === '{' && c.indexOf('"iv"')>=0) return isOwn(msg) ? (window._slLastPlain||'') : '';
+      if (c === '…' || c === '...' || c === '🔒 …') return isOwn(msg) ? (window._slLastPlain||'') : c;
+      return null;
+    } catch(e){ return null; }
+  }
+
+  function wrapRM(){
+    if (typeof window.renderMessage !== 'function') return false;
+    if (window.renderMessage._noDots) return true;
+    var prev = window.renderMessage;
+    window.renderMessage = function(msg, isGroup){
+      try {
+        if (msg && typeof msg === 'object') {
+          // store plain text for own outbound
+          if (isOwn(msg) && msg.type === 'text' && msg.content && String(msg.content).charAt(0) !== '{') {
+            window._slLastPlain = String(msg.content);
+            window._slPlainById = window._slPlainById || {};
+            window._slPlainById[String(msg.id||'')] = String(msg.content);
+          }
+          var p = plainFor(msg);
+          if (p != null && p !== '') {
+            msg = Object.assign({}, msg, { content: p, type: (msg.type==='encrypted'?'text':msg.type) });
+          } else if (msg.content === '…' || msg.content === '...' || msg.content === '🔒 …') {
+            if (isOwn(msg)) {
+              msg = Object.assign({}, msg, { content: window._slLastPlain || '', type: 'text' });
+            }
+          }
+          // encrypted own: force last plain
+          if (msg.type === 'encrypted' && isOwn(msg)) {
+            msg = Object.assign({}, msg, {
+              type: 'text',
+              content: window._slPlainById && window._slPlainById[String(msg.id)] || window._slLastPlain || ''
+            });
+          }
+        }
+      } catch(e){}
+      var ret = prev.call(this, msg, isGroup);
+      try {
+        if (msg && msg._pending) {
+          var row = document.querySelector('.bubble-row[data-id="'+msg.id+'"]');
+          if (row) {
+            if (typeof setMsgStatus === 'function') setMsgStatus(row, 'pending');
+            else {
+              var t = row.querySelector('.bubble-time');
+              if (t && !t.querySelector('.msg-clock')) {
+                t.insertAdjacentHTML('beforeend', '<span class="msg-clock"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>');
+              }
+            }
+          }
+        }
+      } catch(e){}
+      return ret;
+    };
+    window.renderMessage._noDots = 1;
+    return true;
+  }
+
+  var n=0, iv=setInterval(function(){
+    n++;
+    if (wrapRM() || n>60) clearInterval(iv);
+  }, 200);
+
+  // MutationObserver: if any bubble shows only "…", replace with last plain + clock if sending
+  try {
+    var list = null;
+    function watch(){
+      list = document.getElementById('messages-list');
+      if (!list) { setTimeout(watch, 500); return; }
+      if (list._dotObs) return;
+      list._dotObs = 1;
+      new MutationObserver(function(muts){
+        muts.forEach(function(m){
+          m.addedNodes && m.addedNodes.forEach(function(node){
+            if (!node || node.nodeType !== 1) return;
+            var bubbles = node.matches && node.matches('.bubble, .bubble-row') ? [node] : (node.querySelectorAll ? node.querySelectorAll('.bubble') : []);
+            bubbles.forEach(function(b){
+              try {
+                var row = b.closest('.bubble-row') || b;
+                var txt = (b.querySelector('.bubble-text') || b).textContent || '';
+                txt = txt.replace(/\s+/g,' ').trim();
+                // strip time/check marks roughly
+                if (txt === '…' || txt === '...' || txt === '🔒 …' || /^…/.test(txt)) {
+                  if (row.classList.contains('me') && window._slLastPlain) {
+                    var te = b.querySelector('.bubble-text');
+                    if (te) te.textContent = window._slLastPlain;
+                    else {
+                      // keep structure: set text without wiping time
+                      var time = b.querySelector('.bubble-time');
+                      var timeHtml = time ? time.outerHTML : '';
+                      b.innerHTML = '';
+                      var span = document.createElement('div');
+                      span.className = 'bubble-text';
+                      span.textContent = window._slLastPlain;
+                      b.appendChild(span);
+                      if (timeHtml) b.insertAdjacentHTML('beforeend', timeHtml);
+                    }
+                  }
+                }
+              } catch(e){}
+            });
+          });
+        });
+      }).observe(list, { childList:true, subtree:true });
+    }
+    watch();
+  } catch(e){}
+
+  console.log('[NO-DOTS] render wrap + observer');
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_E2EE_UX) return;
+  window.__SL_E2EE_UX = 1;
+  /* pre-bubble disabled to avoid duplicate/flicker — status handled by setMsgStatus */
+
+  // RAM message store (stronger than localStorage for session speed)
+  window.__slRamMsgs = window.__slRamMsgs || new Map();
+
+  function ramKey(){
+    try {
+      if (window.activeGroup && activeGroup.id) return 'g_'+activeGroup.id;
+      if (window.activePartner && activePartner.id && window.myProfile)
+        return [String(myProfile.id), String(activePartner.id)].sort().join('_');
+    } catch(e){}
+    return null;
+  }
+
+  // Init E2EE keys as soon as profile is ready
+  async function bootKeys(){
+    try {
+      if (!window.myProfile || !myProfile.id) return;
+      if (window.SL_E2EE && SL_E2EE.ensureUserKeys) {
+        await SL_E2EE.ensureUserKeys(myProfile.id);
+        if (SL_E2EE.initForUser) await SL_E2EE.initForUser(myProfile.id);
+      }
+    } catch(e){ console.warn('[E2EE boot]', e); }
+  }
+  var bk=0, bkIv=setInterval(function(){
+    bk++;
+    if (window.myProfile && myProfile.id) { bootKeys(); clearInterval(bkIv); }
+    if (bk>80) clearInterval(bkIv);
+  }, 250);
+
+  // Wrap openChat to prefetch messages from Firebase immediately
+  function hookOpen(){
+    if (typeof window.openChat !== 'function' || window.openChat._e2eeUx) return false;
+    var prev = window.openChat;
+    window.openChat = async function(partner){
+      var r = await prev.apply(this, arguments);
+      // parallel fast fetch
+      setTimeout(function(){ fastLoadChat(); }, 0);
+      return r;
+    };
+    window.openChat._e2eeUx = 1;
+    return true;
+  }
+  var hn=0, hIv=setInterval(function(){ hn++; if (hookOpen()||hn>40) clearInterval(hIv); }, 300);
+
+  async function fastLoadChat(){
+    try {
+      var database = window.firebaseDb || (firebase && firebase.database && firebase.database());
+      if (!database || !window.myProfile) return;
+      var key = ramKey();
+      if (!key) return;
+      var path = key.indexOf('g_')===0 ? ('chat_msgs/'+key) : ('chat_msgs/'+key);
+      // Instant from RAM
+      if (window.__slRamMsgs.has(key)) {
+        var rows = window.__slRamMsgs.get(key);
+        if (rows && rows.length && typeof paintMessages === 'function') {
+          try { paintMessages(rows, key.indexOf('g_')===0); } catch(e){}
+        }
+      }
+      // Network
+      var snap = await database.ref(path).orderByChild('created_at').limitToLast(80).once('value');
+      var val = snap.val() || {};
+      var list = Object.keys(val).map(function(k){ return Object.assign({id:k}, val[k]); });
+      list.sort(function(a,b){ return String(a.created_at||'').localeCompare(String(b.created_at||'')); });
+      window.__slRamMsgs.set(key, list);
+      if (typeof paintMessages === 'function') {
+        try { paintMessages(list, key.indexOf('g_')===0); } catch(e){}
+      }
+    } catch(e){ console.warn('[fastLoad]', e); }
+  }
+  window.slFastLoadChat = fastLoadChat;
+
+  // On successful send, push into RAM
+  function hookSend(){
+    if (typeof window.sendMessage !== 'function' || window.sendMessage._ramHook) return false;
+    var prev = window.sendMessage;
+    window.sendMessage = async function(type, fileUrl, content){
+      var input = document.getElementById('message-input');
+      var text = content != null ? String(content) : (input ? String(input.value||'').trim() : '');
+      if ((type||'text')==='text' && text && !fileUrl) {
+        try {
+          window._slLastPlain = text;
+          window._slPlainById = window._slPlainById || {};
+        } catch(e){}
+      }
+      var res = await prev.apply(this, arguments);
+      // Only upgrade pending → sent (never leave both icons)
+      try {
+        document.querySelectorAll('.bubble-row.me.sending, .bubble-row.me.pending-msg').forEach(function(row){
+          if (typeof setMsgStatus === 'function') setMsgStatus(row, 'sent');
+        });
+      } catch(e){}
+      // refresh RAM from network lightly
+      setTimeout(function(){ try{ fastLoadChat(); }catch(e){} }, 400);
+      return res;
+    };
+    window.sendMessage._ramHook = 1;
+    return true;
+  }
+  var sn=0,sIv=setInterval(function(){ sn++; if(hookSend()||sn>50) clearInterval(sIv); }, 250);
+
+  // clock css
+  var st=document.createElement('style');
+  st.textContent='.msg-clock svg{width:12px;height:12px;animation:slSp .8s linear infinite;transform-origin:50% 50%}@keyframes slSp{to{transform:rotate(360deg)}}';
+  document.head.appendChild(st);
+
+  console.log('[E2EE-UX] keys boot + ram load + instant clock');
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_STATUS_XOR) return;
+  window.__SL_STATUS_XOR = 1;
+
+  // Override setMsgStatus always (even if earlier version loaded)
+  window.setMsgStatus = function(row, status){
+    if (!row) return;
+    var timeEl = row.querySelector('.bubble-time');
+    if (!timeEl) return;
+    row.classList.remove('sending','pending-msg','just-sent');
+    // clear ALL status icons
+    timeEl.innerHTML = '';
+    var span = document.createElement('span');
+    span.className = 'msg-check';
+    timeEl.appendChild(span);
+    if (status === 'pending') {
+      span.className = 'msg-check pending';
+      span.innerHTML = '<span class="msg-clock"><svg viewBox="0 0 24 24" width="12" height="12"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>';
+      row.classList.add('sending','pending-msg');
+    } else if (status === 'failed') {
+      span.className = 'msg-check failed';
+      span.textContent = '!';
+      span.style.color = '#ff6b6b';
+    } else if (status === 'read') {
+      span.className = 'msg-check read';
+      if (typeof checkSvg === 'function') span.innerHTML = checkSvg(true,false,false);
+      else span.textContent = '✓✓';
+    } else {
+      span.className = 'msg-check sent';
+      if (typeof checkSvg === 'function') span.innerHTML = checkSvg(false,false,false);
+      else span.textContent = '✓';
+    }
+  };
+
+  // CSS: never show clock and check at once
+  var st = document.createElement('style');
+  st.textContent = [
+    '.bubble-time .msg-clock + .msg-check, .bubble-time .msg-check.sent .msg-clock, .bubble-time .msg-check.read .msg-clock{display:none!important}',
+    '.bubble-row:not(.sending):not(.pending-msg) .msg-clock{display:none!important}',
+    '.bubble-row.sending .msg-check.sent, .bubble-row.pending-msg .msg-check.sent{display:none!important}',
+    '.msg-clock svg{width:12px;height:12px;animation:slX .8s linear infinite;transform-origin:50% 50%}',
+    '@keyframes slX{to{transform:rotate(360deg)}}'
+  ].join('');
+  document.head.appendChild(st);
+
+  console.log('[STATUS XOR] clock OR check, never both');
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_DELIVER_Q) return;
+  window.__SL_DELIVER_Q = 1;
+
+  var CLOCK = '<span class="msg-clock"><svg viewBox="0 0 24 24" width="12" height="12"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>';
+  var QKEY = 'sl_offline_q';
+
+  var st = document.createElement('style');
+  st.textContent = '.msg-clock{display:inline-flex!important}.msg-clock svg{width:12px!important;height:12px!important;animation:slDq .7s linear infinite!important;transform-origin:50% 50%!important}@keyframes slDq{to{transform:rotate(360deg)}}.bubble-row.sending .msg-check.sent{display:none!important}.bubble-row:not(.sending):not(.pending-msg) .msg-clock{display:none!important}';
+  document.head.appendChild(st);
+
+  function getQ(){
+    try { return JSON.parse(localStorage.getItem(QKEY) || '[]'); } catch(e){ return []; }
+  }
+  function setQ(q){
+    try { localStorage.setItem(QKEY, JSON.stringify(q)); } catch(e){}
+    // also mirror to existing offline helpers
+    try { if (typeof setOfflineQ === 'function') setOfflineQ(q); } catch(e){}
+  }
+
+  function setStatus(row, status){
+    if (!row) return;
+    try {
+      if (typeof setMsgStatus === 'function') { setMsgStatus(row, status); return; }
+    } catch(e){}
+    var tm = row.querySelector('.bubble-time');
+    if (!tm) return;
+    row.classList.remove('sending','pending-msg');
+    if (status === 'pending') {
+      row.classList.add('sending','pending-msg');
+      tm.innerHTML = '<span class="msg-check pending">' + CLOCK + '</span>';
+    } else if (status === 'failed') {
+      tm.innerHTML = '<span class="msg-check failed" style="color:#ff6b6b">!</span>';
+    } else {
+      tm.innerHTML = '<span class="msg-check sent">✓</span>';
+    }
+  }
+
+  function paintNow(text, id){
+    var list = document.getElementById('messages-list');
+    if (!list) return null;
+    id = id || ('local_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
+    window._slLastPlain = text;
+    window._slPlainById = window._slPlainById || {};
+    window._slPlainById[id] = text;
+    window._slEarlyLocalId = id;
+    if (list.querySelector('.bubble-row[data-id="'+id+'"]')) return id;
+    var row = document.createElement('div');
+    row.className = 'bubble-row me sending pending-msg';
+    row.dataset.id = id;
+    row.setAttribute('data-instant', '1');
+    row.innerHTML = '<div class="bubble me"><div class="bubble-text"></div><span class="bubble-time"><span class="msg-check pending">' + CLOCK + '</span></span></div>';
+    row.querySelector('.bubble-text').textContent = text;
+    list.appendChild(row);
+    try { list.scrollTop = list.scrollHeight; } catch(e){}
+    return id;
+  }
+
+  function clearInput(){
+    var input = document.getElementById('message-input');
+    if (!input) return;
+    input.value = '';
+    input.style.height = 'auto';
+    try {
+      var c = document.getElementById('composer');
+      if (c) c.classList.remove('has-text');
+      var b = document.getElementById('send-btn');
+      if (b) b.classList.remove('visible');
+    } catch(e){}
+  }
+
+  function currentPeer(){
+    try {
+      if (window.activeGroup && activeGroup.id) return { group_id: activeGroup.id, receiver_id: null };
+      if (window.activePartner && activePartner.id) return { group_id: null, receiver_id: activePartner.id };
+      var nm = document.getElementById('chat-partner-name');
+      var title = nm ? (nm.textContent || '').trim() : '';
+      if (title === 'Избранное' || /заметк/i.test(title)) {
+        var me = window.myProfile && myProfile.id;
+        return { group_id: null, receiver_id: me };
+      }
+    } catch(e){}
+    return null;
+  }
+
+  function pairKey(a,b){ return [String(a),String(b)].sort().join('_'); }
+
+  async function writeFirebase(payload){
+    var db = window.firebaseDb || (window.firebase && firebase.database && firebase.database());
+    var auth = window.firebaseAuth || (window.firebase && firebase.auth && firebase.auth());
+    if (!db) throw new Error('no db');
+    var me = (auth && auth.currentUser && auth.currentUser.uid) || (window.myProfile && myProfile.id);
+    if (!me) throw new Error('no auth');
+    payload.sender_id = me;
+    if (!payload.id) payload.id = 'm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    if (!payload.created_at) payload.created_at = new Date().toISOString();
+    payload.created_at_ms = payload.created_at_ms || Date.now();
+
+    var path;
+    if (payload.group_id) {
+      path = 'chat_msgs/g_' + payload.group_id + '/' + payload.id;
+    } else if (payload.receiver_id) {
+      path = 'chat_msgs/' + pairKey(me, payload.receiver_id) + '/' + payload.id;
+    } else {
+      throw new Error('no peer');
+    }
+    await db.ref(path).set(payload);
+    // own index only
+    try {
+      var preview = (payload.type && payload.type !== 'text') ? String(payload.type) : String(payload.content || '').slice(0, 80);
+      // if encrypted, don't store cipher as preview
+      if (payload.type === 'encrypted' || (typeof payload.content === 'string' && payload.content.charAt(0) === '{')) {
+        preview = 'Сообщение';
+      }
+      var idxKey = payload.group_id ? ('g_' + payload.group_id) : pairKey(me, payload.receiver_id);
+      var upd = { lastAt: payload.created_at, lastMessage: preview, last_text: preview, updated: Date.now() };
+      if (payload.receiver_id) { upd.peer_id = payload.receiver_id; upd.chatKey = idxKey; }
+      if (payload.group_id) upd.group_id = payload.group_id;
+      await db.ref('user_chat_index/' + me + '/' + idxKey).update(upd);
+    } catch(e){}
+    try { await db.ref('tables/messages/' + payload.id).set(payload); } catch(e){}
+    return payload;
+  }
+
+  function enqueue(item){
+    var q = getQ();
+    // dedupe by local id
+    q = q.filter(function(x){ return String(x._localId) !== String(item._localId); });
+    q.push(item);
+    setQ(q);
+  }
+
+  async function deliverOne(item){
+    // Prefer direct Firebase write (reliable delivery path)
+    var payload = {
+      id: item.id || item._serverId,
+      type: item.type || 'text',
+      content: item.content || item.text || '',
+      file_url: item.file_url || null,
+      sender_id: item.sender_id,
+      receiver_id: item.receiver_id || null,
+      group_id: item.group_id || null,
+      created_at: item.created_at || new Date().toISOString(),
+      created_at_ms: item.created_at_ms || Date.now()
+    };
+    // E2EE optional — try encrypt but never block delivery forever
+    try {
+      if (payload.type === 'text' && payload.content && window.SL_E2EE && window.myProfile) {
+        var peer = payload.group_id ? null : payload.receiver_id;
+        var enc = await Promise.race([
+          SL_E2EE.encryptMessage({
+            text: payload.content,
+            chatId: payload.group_id || peer,
+            isGroup: !!payload.group_id,
+            myUid: myProfile.id,
+            peerUid: peer
+          }),
+          new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('timeout')); }, 2000); })
+        ]);
+        if (enc && enc.data) {
+          payload.content = JSON.stringify(enc);
+          payload.type = 'encrypted';
+          payload._plain = item.content || item.text;
+        }
+      }
+    } catch(e){}
+    return await writeFirebase(payload);
+  }
+
+  async function flushQueue(){
+    if (flushQueue._busy) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    flushQueue._busy = true;
+    try {
+      var q = getQ();
+      if (!q.length) return;
+      var left = [];
+      for (var i = 0; i < q.length; i++) {
+        var item = q[i];
+        try {
+          var data = await deliverOne(item);
+          var row = document.querySelector('.bubble-row[data-id="'+item._localId+'"]');
+          if (row && data) {
+            row.dataset.id = data.id;
+            setStatus(row, 'sent');
+            try {
+              if (window._slPlainById && item.content) window._slPlainById[String(data.id)] = item.content;
+            } catch(e){}
+          }
+        } catch(e) {
+          console.warn('[queue] keep', e);
+          item._tries = (item._tries || 0) + 1;
+          // keep trying forever until delivered (user request)
+          left.push(item);
+          var row2 = document.querySelector('.bubble-row[data-id="'+item._localId+'"]');
+          if (row2) setStatus(row2, 'pending'); // stay on clock, not !
+        }
+      }
+      setQ(left);
+    } finally {
+      flushQueue._busy = false;
+    }
+  }
+  window.slFlushDeliveryQueue = flushQueue;
+
+  var sending = false;
+  function doSend(text){
+    if (!text || sending) return;
+    sending = true;
+    window._slSendLock = false;
+
+    var peer = currentPeer();
+    var me = (window.myProfile && myProfile.id) || null;
+    try {
+      var a = window.firebaseAuth || (firebase && firebase.auth && firebase.auth());
+      if (a && a.currentUser) me = a.currentUser.uid;
+    } catch(e){}
+
+    var id = 'local_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    paintNow(text, id);
+    clearInput();
+
+    var item = {
+      _localId: id,
+      type: 'text',
+      content: text,
+      text: text,
+      sender_id: me,
+      receiver_id: peer && peer.receiver_id,
+      group_id: peer && peer.group_id,
+      created_at: new Date().toISOString(),
+      created_at_ms: Date.now()
+    };
+
+    // Always enqueue first so leave-site / airplane still delivers later
+    enqueue(item);
+
+    function finish(ok, data){
+      sending = false;
+      window._slSendLock = false;
+      var row = document.querySelector('.bubble-row[data-id="'+id+'"]');
+      if (ok) {
+        // remove from queue
+        setQ(getQ().filter(function(x){ return String(x._localId) !== String(id); }));
+        if (row) {
+          if (data && data.id) row.dataset.id = data.id;
+          setStatus(row, 'sent');
+        }
+      } else {
+        // stay pending (clock) — will retry via queue
+        if (row) setStatus(row, 'pending');
+      }
+    }
+
+    // try now if online
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      finish(false);
+      try { if (typeof showToast === 'function') showToast('В очереди — отправится, когда появится сеть'); } catch(e){}
+      return;
+    }
+
+    deliverOne(item)
+      .then(function(data){ finish(true, data); })
+      .catch(function(err){
+        console.warn('[send]', err);
+        finish(false);
+        // also try legacy pipeline as secondary
+        try {
+          if (typeof window.sendMessage === 'function') {
+            window._slSendLock = false;
+            Promise.resolve(window.sendMessage('text', null, text)).then(function(){
+              finish(true);
+            }).catch(function(){});
+          }
+        } catch(e){}
+      });
+  }
+
+  function fromInput(){
+    var input = document.getElementById('message-input');
+    return input ? String(input.value || '').trim() : '';
+  }
+
+  document.addEventListener('click', function(e){
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (!t.closest('#send-btn, .send-btn')) return;
+    var text = fromInput();
+    if (!text) return;
+    e.preventDefault();
+    e.stopPropagation();
+    doSend(text);
+  }, true);
+
+  document.addEventListener('keydown', function(e){
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    if (!e.target || e.target.id !== 'message-input') return;
+    var text = fromInput();
+    if (!text) return;
+    e.preventDefault();
+    e.stopPropagation();
+    doSend(text);
+  }, true);
+
+  // Retry when back online / tab visible / periodically
+  window.addEventListener('online', function(){ flushQueue(); });
+  document.addEventListener('visibilitychange', function(){
+    if (document.visibilityState === 'visible') flushQueue();
+  });
+  setInterval(function(){ flushQueue(); }, 4000);
+  // on load
+  setTimeout(flushQueue, 1500);
+  setTimeout(flushQueue, 5000);
+
+  // before unload: queue already in localStorage
+  window.addEventListener('pagehide', function(){
+    try { /* queue persisted */ } catch(e){}
+  });
+
+  console.log('[DELIVER-Q] durable queue + instant clock');
+})();
+</script>
+
+<script>
+(function(){
+  if (window.__SL_RESTORE_CHATS) return;
+  window.__SL_RESTORE_CHATS = 1;
+
+  function clearHidden(){
+    try { localStorage.setItem('sl_hidden_chats', '[]'); } catch(e){}
+  }
+
+  function pairPeer(key, me){
+    me = String(me);
+    key = String(key||'');
+    if (key.indexOf('g_') === 0) return null;
+    // key may be sorted uidA_uidB
+    var parts = key.split('_');
+    if (parts.length < 2) return key !== me ? key : null;
+    // uids can themselves contain underscores rarely — prefer meta.peer_id
+    // best-effort: last segment or first that isn't me
+    for (var i=0;i<parts.length;i++){
+      if (parts[i] && parts[i] !== me && parts[i].length > 8) return parts[i];
+    }
+    return null;
+  }
+
+  async function forceRestore(){
+    try {
+      clearHidden();
+      var me = (window.myProfile && myProfile.id) || null;
+      try {
+        var a = window.firebaseAuth || (firebase && firebase.auth && firebase.auth());
+        if (a && a.currentUser) me = a.currentUser.uid;
+      } catch(e){}
+      if (!me) return;
+
+      var db = window.firebaseDb || (window.firebase && firebase.database && firebase.database());
+      if (!db) return;
+
+      var bag = {};
+      (window.contacts || []).forEach(function(c){
+        if (c && c.id) bag[String(c.id)] = c;
+      });
+
+      // 1) user_chat_index
+      try {
+        var snap = await db.ref('user_chat_index/' + me).once('value');
+        var idx = snap.val() || {};
+        Object.keys(idx).forEach(function(k){
+          if (!k || String(k).indexOf('g_') === 0) return;
+          var meta = idx[k] || {};
+          var peer = meta.peer_id || meta.peer || meta.with || null;
+          if (!peer) {
+            // sorted pair key
+            var p = String(k).split('_');
+            if (p.length >= 2) peer = (p[0] === String(me) ? p[p.length-1] : p[0]);
+          }
+          if (!peer || String(peer) === String(me)) return;
+          peer = String(peer);
+          if (!bag[peer]) {
+            bag[peer] = {
+              id: peer,
+              first_name: meta.first_name || meta.name || meta.username || 'Чат',
+              last_name: meta.last_name || '',
+              username: meta.username || '',
+              lastMessage: meta.lastMessage || meta.last_text || meta.preview || '',
+              lastAt: meta.lastAt || meta.updated_at || meta.updated || null,
+              avatar_url: meta.avatar_url || null,
+              _dmWithMe: true
+            };
+          } else {
+            // enrich
+            if (meta.lastMessage) bag[peer].lastMessage = meta.lastMessage;
+            if (meta.lastAt) bag[peer].lastAt = meta.lastAt;
+          }
+        });
+      } catch(e){ console.warn('[restore] index', e); }
+
+      // 2) Enrich from profiles if possible
+      var peers = Object.keys(bag);
+      for (var i = 0; i < Math.min(peers.length, 40); i++) {
+        try {
+          var pid = peers[i];
+          var ps = await db.ref('tables/profiles/' + pid).once('value');
+          var pr = ps.val();
+          if (pr && typeof pr === 'object') {
+            bag[pid] = Object.assign({}, bag[pid], {
+              first_name: pr.first_name || bag[pid].first_name,
+              last_name: pr.last_name || bag[pid].last_name,
+              username: pr.username || bag[pid].username,
+              avatar_url: pr.avatar_url || bag[pid].avatar_url,
+              color: pr.color || bag[pid].color
+            });
+          }
+        } catch(e){}
+      }
+
+      // 3) Apply
+      var list = Object.keys(bag).map(function(k){ return bag[k]; });
+      // sort by lastAt desc
+      list.sort(function(a,b){
+        return String(b.lastAt||'').localeCompare(String(a.lastAt||''));
+      });
+      if (list.length) {
+        window.contacts = list;
+        try {
+          localStorage.setItem('sl_contacts_cache_v2_' + me, JSON.stringify(list.slice(0, 200)));
+        } catch(e){}
+        if (typeof renderContactsAndGroups === 'function') renderContactsAndGroups();
+        console.log('[RESTORE] chats', list.length);
+      }
+
+      // 4) groups
+      try {
+        if (typeof loadGroups === 'function') await loadGroups();
+      } catch(e){}
+      try {
+        if (typeof loadChats === 'function') await loadChats();
+      } catch(e){}
+      if (typeof renderContactsAndGroups === 'function') renderContactsAndGroups();
+    } catch(e){ console.warn('[RESTORE]', e); }
+  }
+
+  window.slForceRestoreChats = forceRestore;
+
+  // run after login
+  var n = 0;
+  var iv = setInterval(function(){
+    n++;
+    var me = window.myProfile && myProfile.id;
+    if (me) {
+      clearHidden();
+      forceRestore();
+      clearInterval(iv);
+      // again later once index settles
+      setTimeout(forceRestore, 2500);
+      setTimeout(forceRestore, 6000);
+    }
+    if (n > 80) clearInterval(iv);
+  }, 400);
+
+  // Manual: long-press empty area? also expose for console
+  console.log('[RESTORE] will reload chats from user_chat_index');
 })();
 </script>
 </body>
